@@ -6,16 +6,30 @@ pub mod directory;
 pub mod ebook;
 pub mod image;
 pub mod loading;
+pub mod mesh;
 pub mod pdf;
 pub mod plugin;
+pub mod step;
+pub mod stl;
 pub mod tar;
 pub mod text;
+pub mod three_mf;
 pub mod video;
 pub mod zip;
 
 use crate::app::Kiorg;
-use crate::models::preview_content::PreviewContent;
+use crate::models::dir_entry::DirEntryMeta;
+use crate::models::preview_content::{MeshMeta, PreviewContent};
 use crate::utils::preview_cache;
+
+fn load_mesh_file(entry: DirEntryMeta) -> Result<MeshMeta, String> {
+    match path_to_ext_info(&entry.path).as_str() {
+        "stl" => stl::load(entry),
+        "3mf" => three_mf::load(entry),
+        "step" | "stp" => step::load(entry),
+        other => Err(format!("unsupported mesh format: {other}")),
+    }
+}
 
 // return extension if available, otherwise return file name
 // returned values are always lowercased
@@ -115,9 +129,17 @@ macro_rules! epub_extensions {
     };
 }
 
+#[macro_export]
+macro_rules! mesh_extensions {
+    () => {
+        "stl" | "3mf" | "step" | "stp"
+    };
+}
+
 // Public macros for use in other modules
 pub use epub_extensions;
 pub use image_extensions;
+pub use mesh_extensions;
 pub use pdf_extensions;
 pub use tar_extensions;
 pub use video_extensions;
@@ -251,6 +273,11 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
             loading::load_preview_async(app, entry.meta.clone(), move |entry| {
                 pdf::extract_pdf_metadata(entry, &ctx_clone)
                     .map(|(meta, _)| PreviewContent::Pdf(meta))
+            });
+        }
+        mesh_extensions!() => {
+            loading::load_preview_async(app, entry.meta.clone(), move |entry| {
+                load_mesh_file(entry).map(PreviewContent::Mesh)
             });
         }
         // All other files
