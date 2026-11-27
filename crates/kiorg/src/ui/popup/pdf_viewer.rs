@@ -222,7 +222,8 @@ pub fn render_popup(ui: &mut egui::Ui, viewer_content: &mut PdfViewerContent, co
     let remaining_width = ui.available_width();
     let remaining_height = ui.available_height();
     let pdf_image = egui::Image::new(viewer_content.meta.cover.clone());
-    let page_id = egui::Id::new(&viewer_content.meta.file_id).with(current_page);
+    // One zoom for the whole file. Page size does not pick a new fit.
+    let page_id = egui::Id::new(&viewer_content.meta.file_id);
     crate::ui::preview::image::render_interactive(
         ui,
         &pdf_image,
