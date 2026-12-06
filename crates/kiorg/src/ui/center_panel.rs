@@ -10,9 +10,6 @@ use crate::ui::file_list::{self, ROW_HEIGHT, TableHeaderParams};
 use crate::ui::popup::PopupType;
 use crate::utils::file_operations;
 
-// TODO: make this configurable
-const PADDING_ROWS: usize = 3;
-
 fn new_unique_path_name_for_paste(
     path: &std::path::Path,
     current_path: &std::path::Path,
@@ -153,62 +150,74 @@ fn scroll_end_snap_target(snapshot: ScrollSnapshot, spaced_row_height: f32) -> O
     (remainder > 0.0 && remainder < spaced_row_height).then_some(max_offset)
 }
 
-fn scroll_by_filtered_index(
-    mut scroll_area: egui::ScrollArea,
+/// Context rows kept visible on both sides of the selected row when it is
+/// brought into view, vim `'scrolloff'` style.
+const SCROLLOFF_ROWS: usize = 5;
+
+/// Returns the scroll offset that keeps [`SCROLLOFF_ROWS`] context rows
+/// visible below and above the selected row, vim `'scrolloff'` style.
+///
+/// The selection must stay inside a band of offsets: at most
+/// [`SCROLLOFF_ROWS`] rows may sit above it, and the viewport must show at
+/// least [`SCROLLOFF_ROWS`] rows beneath it. Clamping the current offset into
+/// that band (and then into `[0, max_offset]`) degrades gracefully at the
+/// list boundaries — near the top or the bottom the view pins to the
+/// boundary, which is exactly vim's behavior — so no per-direction special
+/// cases are needed.
+fn scrolloff_target(
+    current_offset: f32,
     filtered_index: usize,
-    scroll_range: Option<&std::ops::Range<usize>>,
     spaced_row_height: f32,
+    spacing_y: f32,
+    viewport_height: f32,
+    total_rows: usize,
+) -> f32 {
+    let max_offset = (spaced_row_height * total_rows as f32 - spacing_y - viewport_height).max(0.0);
+
+    // Offset lower bound: SCROLLOFF_ROWS rows visible below the selection.
+    // Offset upper bound: SCROLLOFF_ROWS rows visible above the selection.
+    let top_bound = filtered_index.saturating_sub(SCROLLOFF_ROWS) as f32 * spaced_row_height;
+    let bottom_bound = (((filtered_index + 1 + SCROLLOFF_ROWS) as f32 * spaced_row_height)
+        - spacing_y
+        - viewport_height)
+        .max(0.0);
+
+    let target = if bottom_bound <= top_bound {
+        current_offset.clamp(bottom_bound, top_bound)
+    } else {
+        // The scrolloff band is taller than the viewport: keep the selection
+        // pinned to the nearer list boundary.
+        if filtered_index * 2 + 1 >= total_rows {
+            max_offset
+        } else {
+            0.0
+        }
+    };
+    target.clamp(0.0, max_offset)
+}
+
+fn scroll_by_filtered_index(
+    scroll_area: egui::ScrollArea,
+    filtered_index: usize,
+    snapshot: Option<ScrollSnapshot>,
+    spaced_row_height: f32,
+    spacing_y: f32,
     total_rows: usize,
 ) -> egui::ScrollArea {
     // Return early if scroll_range is None
-    let Some(scroll_range) = scroll_range else {
+    let Some(snapshot) = snapshot else {
         return scroll_area;
     };
 
-    // scroll_area will always be lagging one cycle behind, i.e. it shows the view port before
-    // current action has been processed
-    // range end is exclusive not inclusive, so subtract 1
-    let rows = scroll_range.end - scroll_range.start - 1;
-
-    // NOTE: for some reason, the range provided by show_rows has 2 more rows than what's visible
-    // on the viewport
-    let rows_offset = 2;
-
-    // where there are not enough entries to fill the viewport, just start from 0
-    // if filtered_index + rows_offset < rows || rows_offset > rows {
-    if filtered_index + PADDING_ROWS < rows || rows_offset > rows {
-        return scroll_area.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_page_end_index = filtered_index + PADDING_ROWS + rows_offset;
-    // TODO: y offset is off for the last few rows, this is workaround to avoid
-    // excessive scroll when we reach the end
-    //
-    // note that we also need to check for scroll_range.end so jumping to the
-    // last page still works.
-    if filtered_index < scroll_range.end && scroll_page_end_index >= total_rows {
-        return scroll_area;
-    }
-
-    if filtered_index <= scroll_range.start + PADDING_ROWS {
-        // scrolling up, reached start of view port + row padding
-        // y for selected row
-        let entry_y = filtered_index as f32 * spaced_row_height;
-        // 3 rows before the selected row
-        let scroll_y = spaced_row_height.mul_add(-(PADDING_ROWS as f32), entry_y);
-        scroll_area = scroll_area.vertical_scroll_offset(scroll_y.max(0.0));
-    } else if scroll_page_end_index >= scroll_range.end {
-        // scrolling down, reached end of view port + row padding
-        let entry_y = filtered_index as f32 * spaced_row_height; // y for selected row
-        let scroll_y = entry_y
-            // adjust by 3 rows after the selected row
-            + spaced_row_height * PADDING_ROWS as f32
-            // find y for first row in the viewport
-            - ((rows - 1) as f32 * spaced_row_height);
-        scroll_area = scroll_area.vertical_scroll_offset(scroll_y.max(0.0));
-    }
-
-    scroll_area
+    let target = scrolloff_target(
+        snapshot.offset_y,
+        filtered_index,
+        spaced_row_height,
+        spacing_y,
+        snapshot.viewport_height,
+        total_rows,
+    );
+    scroll_area.vertical_scroll_offset(target)
 }
 
 /// Enum to represent actions triggered by the context menu.
@@ -394,8 +403,9 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                             scroll_area = scroll_by_filtered_index(
                                 scroll_area,
                                 filtered_index,
-                                app.scroll_range.as_ref(),
+                                app.scroll_state,
                                 spaced_row_height,
+                                ui_spacing,
                                 total_rows,
                             );
                         }
@@ -836,6 +846,57 @@ mod tests {
         // The offset can transiently exceed the max until egui clamps it.
         let snap = snapshot(750.0, 1397.0, 700.0, true);
         assert_eq!(scroll_end_snap_target(snap, 23.0), None);
+    }
+
+    // ---- vim-style scrolloff ----
+    // 40 rows of 20pt + 3pt spacing: content 917pt, viewport 751pt, max
+    // offset 166pt. `current` mirrors the offset before the selection moved.
+
+    fn scrolloff(current: f32, filtered_index: usize, viewport_height: f32) -> f32 {
+        scrolloff_target(current, filtered_index, 23.0, 3.0, viewport_height, 40)
+    }
+
+    #[test]
+    fn test_scrolloff_mid_list_does_not_move() {
+        // Selection well inside the band: nothing to do.
+        assert_eq!(scrolloff(0.0, 20, 751.0), 0.0);
+        assert_eq!(scrolloff(120.0, 20, 751.0), 120.0);
+    }
+
+    #[test]
+    fn test_scrolloff_keeps_rows_below_selection() {
+        // Walking down: the band's lower bound scrolls just enough to keep
+        // five rows visible below the selection (one row per step).
+        assert_eq!(scrolloff(0.0, 27, 751.0), 5.0);
+        assert_eq!(scrolloff(5.0, 28, 751.0), 28.0);
+        assert_eq!(scrolloff(28.0, 29, 751.0), 51.0);
+    }
+
+    #[test]
+    fn test_scrolloff_pins_to_end_when_tail_cannot_fill_scrolloff() {
+        // Selecting entry 35 of 40: only four rows exist below, so the view
+        // pins to the end of the list — entries 36-40 all visible, handle
+        // flush with the bottom of the track.
+        assert_eq!(scrolloff(143.0, 34, 751.0), 166.0);
+        assert_eq!(scrolloff(166.0, 35, 751.0), 166.0);
+        assert_eq!(scrolloff(166.0, 39, 751.0), 166.0);
+    }
+
+    #[test]
+    fn test_scrolloff_keeps_rows_above_selection() {
+        // Walking up: the band's upper bound scrolls just enough to keep five
+        // rows visible above the selection.
+        assert_eq!(scrolloff(166.0, 8, 751.0), 69.0);
+        // At the very top the view returns fully to the start.
+        assert_eq!(scrolloff(166.0, 2, 751.0), 0.0);
+    }
+
+    #[test]
+    fn test_scrolloff_pins_to_nearer_boundary_when_band_does_not_fit() {
+        // Viewport smaller than the scrolloff band: pin to whichever list
+        // boundary the selection is nearer to.
+        assert_eq!(scrolloff(400.0, 39, 100.0), 817.0);
+        assert_eq!(scrolloff(400.0, 0, 100.0), 0.0);
     }
 
     fn create_test_files(dir: &std::path::Path, count: usize) {
