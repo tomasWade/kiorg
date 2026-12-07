@@ -142,8 +142,11 @@ pub struct AppState {
     // Add more fields here in the future
 }
 
-/// Scroll area geometry captured from the previous frame, used to align the
-/// end of the file list with the bottom of the viewport.
+/// Scroll area geometry captured from the previous frame. Used to align the
+/// end of the file list with the bottom of the viewport while scrolling
+/// toward the end (see `scroll_end_snap_target`), and to keep the configured
+/// scrolloff context rows around the keyboard selection (see
+/// `scrolloff_target`).
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollSnapshot {
     pub offset_y: f32,
